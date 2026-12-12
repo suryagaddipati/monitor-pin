@@ -79,6 +79,7 @@ final class Pin: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Reset All Displays", action: #selector(resetAllDisplays), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit Monitor Pin", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
@@ -118,6 +119,16 @@ final class Pin: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.terminate(nil)
             return
         }
+        clearPin()
+    }
+
+    @objc func resetAllDisplays() {
+        check?.cancel()
+        CGRestorePermanentDisplayConfiguration()
+        clearPin()
+    }
+
+    private func clearPin() {
         kept = nil
         hiddenIDs = []
         updateIcon()
