@@ -167,7 +167,7 @@ final class Pin: NSObject, NSApplicationDelegate, ObservableObject {
     func applyDeskMode(_ mode: DeskMode) {
         if modeInProgress { queuedMode = mode; return }
         let serials = deskSerials()
-        guard serials.count == 2 else { return error("Show both monitors on the Mac mini once to learn Left and Right.") }
+        guard serials.count == 2 else { return error("Show both monitors on this Mac once to learn Left and Right.") }
         if kept != nil {
             guard restoreHiddenDisplays() else { return error("Couldn’t restore displays before switching modes.") }
             clearPin()
@@ -185,8 +185,9 @@ final class Pin: NSObject, NSApplicationDelegate, ObservableObject {
                     return
                 }
                 if let failure { self.error(failure); return }
-                if mode == .miniLeft || mode == .miniRight {
-                    let serial = serials[mode == .miniLeft ? 0 : 1]
+                if mode.inputs.contains(DisplayInput.macMini), mode.inputs.contains(DisplayInput.workMac),
+                   let side = mode.inputs.firstIndex(of: DisplayInput.local) {
+                    let serial = serials[side]
                     let screens = Display.current
                     if screens.count == 2, screens.allSatisfy(\.isDellP3225QE),
                        let target = screens.first(where: { CGDisplaySerialNumber($0.id) == serial }) {

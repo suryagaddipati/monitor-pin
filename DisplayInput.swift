@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.ps
 
 enum DeskMode: Int, CaseIterable {
     case soloMini, soloWork, miniLeft, miniRight
@@ -27,6 +28,17 @@ enum DisplayInput {
     static let macMini = 15
     static let workMac = 27
     static let dellPorts = [(macMini, "Mac mini (DisplayPort)"), (workMac, "Work MacBook Pro (USB-C)")]
+
+    // In this desk setup the notebook is wired to USB-C and the desktop to DP.
+    static let local: Int = {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return macMini }
+        let hasBattery = sources.contains { source in
+            let details = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any]
+            return details?[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
+        }
+        return hasBattery ? workMac : macMini
+    }()
 
     static func label(_ code: Int) -> String {
         if code == 17 { return "HDMI" }
@@ -58,7 +70,7 @@ enum DisplayInput {
     }
 
     // Direct DDC discovery also sees monitors that have disappeared from NSScreen.
-    static func apply(_ mode: DeskMode, serials: [UInt32]) -> String? {
+    static func apply(_ mode: DeskMode, serials: [UInt32], localInput: Int = local) -> String? {
         guard serials.count == 2, mode.inputs.count == 2,
               let list = run(["list", "all", "detailed"]) else { return "Connect both monitors and enable DDC/CI." }
         var found: [UInt32: [String]] = [:]
@@ -74,8 +86,8 @@ enum DisplayInput {
         }
         let selectors = serials.compactMap { found[$0]?.count == 1 ? found[$0]?.first : nil }
         guard Set(selectors).count == 2 else { return "Both desk monitors must be reachable over DDC/CI." }
-        // Bring a mini screen back before handing the opposite screen to the work Mac.
-        for i in mode.inputs.indices.sorted(by: { mode.inputs[$0] < mode.inputs[$1] }) {
+        // Keep the issuing Mac visible first when the preset assigns it a screen.
+        for i in mode.inputs.indices.sorted(by: { mode.inputs[$0] == localInput && mode.inputs[$1] != localInput }) {
             let selector = "serial=" + selectors[i]
             let code = mode.inputs[i]
             if let value = run([selector, "get", "input"]).flatMap(UInt16.init), Int(value & 0xff) == code { continue }
