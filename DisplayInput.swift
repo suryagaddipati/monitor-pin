@@ -21,6 +21,11 @@ enum DeskMode: Int, CaseIterable {
         case .miniRight: return [DisplayInput.workMac, DisplayInput.macMini]
         }
     }
+
+    /// Split layouts assign each Mac a different screen.
+    var isSplit: Bool {
+        inputs.contains(DisplayInput.macMini) && inputs.contains(DisplayInput.workMac)
+    }
 }
 
 enum DisplayInput {
@@ -70,9 +75,8 @@ enum DisplayInput {
     }
 
     // Direct DDC discovery also sees monitors that have disappeared from NSScreen.
-    static func apply(_ mode: DeskMode, serials: [UInt32], localInput: Int = local) -> String? {
-        guard serials.count == 2, mode.inputs.count == 2,
-              let list = run(["list", "all", "detailed"]) else { return "Connect both monitors and enable DDC/CI." }
+    // Split out as a pure function so the list parser is testable without hardware.
+    static func parseList(_ list: String) -> [UInt32: [String]] {
         var found: [UInt32: [String]] = [:]
         for block in ("\n" + list).components(separatedBy: "\n[").dropFirst() {
             var fields: [String: String] = [:]
@@ -84,6 +88,13 @@ enum DisplayInput {
                let number = fields["Serial"]?.split(separator: " ").first.flatMap({ UInt32($0) }),
                let serial = fields["AN Serial"], !serial.isEmpty { found[number, default: []].append(serial) }
         }
+        return found
+    }
+
+    static func apply(_ mode: DeskMode, serials: [UInt32], localInput: Int = local) -> String? {
+        guard serials.count == 2, mode.inputs.count == 2,
+              let list = run(["list", "all", "detailed"]) else { return "Connect both monitors and enable DDC/CI." }
+        let found = parseList(list)
         let selectors = serials.compactMap { found[$0]?.count == 1 ? found[$0]?.first : nil }
         guard Set(selectors).count == 2 else { return "Both desk monitors must be reachable over DDC/CI." }
         // Keep the issuing Mac visible first when the preset assigns it a screen.
