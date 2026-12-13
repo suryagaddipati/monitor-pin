@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 typealias ID = CGDirectDisplayID
 typealias Enable = @convention(c) (CGDisplayConfigRef, ID, Int32) -> CGError
@@ -13,17 +14,31 @@ let enable: Enable? = {
 
 struct Display {
     let id: ID
-    let name: String
+    let frame: NSRect
+    let isDellP3225QE: Bool
+    let defaultName: String
+    let uuid: String
+    let aliasKey: String
+    var name: String { UserDefaults.standard.string(forKey: aliasKey) ?? defaultName }
     static var current: [Display] {
         let screens = NSScreen.screens.sorted { $0.frame.minX < $1.frame.minX }
-        return screens.compactMap { screen in
+        let positions = layoutPositions(screens.map(\.frame))
+        return zip(screens, positions).compactMap { screen, position in
             guard let id = screen.deviceDescription[.init("NSScreenNumber")] as? ID else { return nil }
             let name = screen.localizedName
-            let peers = screens.filter { $0.localizedName == name }
-            let suffix = peers.count == 2 && peers[0].frame.minX != peers[1].frame.minX
-                ? (peers[0] == screen ? " (Left)" : " (Right)")
-                : (peers.count > 1 ? " (#\(id))" : "")
-            return Display(id: id, name: name + suffix)
+            guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+            let uuidString = CFUUIDCreateString(nil, uuid) as String
+            let vendor = CGDisplayVendorNumber(id)
+            let model = CGDisplayModelNumber(id)
+            let serial = CGDisplaySerialNumber(id)
+            let identity = serial == 0 ? uuidString : "\(vendor)-\(model)-\(serial)"
+            let key = "displayPosition." + identity
+            let savedPosition = UserDefaults.standard.string(forKey: key)
+            if !position.isEmpty && position != savedPosition { UserDefaults.standard.set(position, forKey: key) }
+            let location = position.isEmpty ? (savedPosition ?? "") : position
+            let defaultName = location.isEmpty ? name : location
+            return Display(id: id, frame: screen.frame, isDellP3225QE: vendor == 0x10ac && model == 0x437f,
+                           defaultName: defaultName, uuid: uuidString, aliasKey: "displayName." + identity)
         }
     }
 }
@@ -41,51 +56,155 @@ func change(_ ids: [ID], on: Bool) -> Bool {
     return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
 }
 
-final class Pin: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Pin: NSObject, NSApplicationDelegate, ObservableObject {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    var kept: Display?
+    @Published var kept: Display?
     var hiddenIDs = [ID]()
     var check: DispatchWorkItem?
 
+    var shortcuts: PinShortcut?
+    @Published var modeInProgress = false
+    var queuedMode: DeskMode?
+
+    func deskSerials() -> [UInt32] {
+        let screens = Display.current.filter(\.isDellP3225QE)
+        let key = "deskSerialsLeftToRight"
+        let serials = screens.map { CGDisplaySerialNumber($0.id) }
+        if screens.count == 2, screens[0].frame.midX < screens[1].frame.midX,
+           !serials.contains(0), Set(serials).count == 2 {
+            if UserDefaults.standard.array(forKey: key) as? [UInt32] != serials {
+                UserDefaults.standard.set(serials, forKey: key)
+            }
+            return serials
+        }
+        return UserDefaults.standard.array(forKey: key) as? [UInt32] ?? []
+    }
+    let inputQueue = DispatchQueue(label: "local.monitorpin.inputs")
+    @Published var lastReads: [String: (time: Date, code: Int?)] = [:]
+    var pendingReads = Set<String>()
+    @Published var pendingWrites = Set<String>()
+    @Published var screens: [Display] = []
+    let panel = NSPopover()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(togglePanel)
+        panel.behavior = .transient
+        _ = deskSerials()
+        shortcuts = PinShortcut { [weak self] in
+            guard let self, !self.modeInProgress else { return }
+            self.toggleAtPointer()
+        }
         updateIcon()
     }
 
     func updateIcon() {
-        item.button?.image = NSImage(systemSymbolName: kept == nil ? "display" : "pin.fill",
+        item.button?.image = NSImage(systemSymbolName: "display",
                                     accessibilityDescription: "Monitor Pin")
         item.button?.toolTip = kept.map { "Pinned to " + $0.name } ?? "Monitor Pin"
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        if let kept {
-            menu.addItem(withTitle: kept.name, action: nil, keyEquivalent: "").state = .on
-            menu.addItem(withTitle: "Restore Displays", action: #selector(restore), keyEquivalent: "r").target = self
-        } else {
-            let screens = Display.current
-            if enable == nil || screens.count < 2 {
-                menu.addItem(withTitle: enable == nil ? "Display control unavailable" : "Connect another display",
-                             action: nil, keyEquivalent: "")
-            } else {
-                for screen in screens {
-                    let row = menu.addItem(withTitle: "Pin to " + screen.name, action: #selector(pin), keyEquivalent: "")
-                    row.target = self
-                    row.representedObject = screen.id
+    @objc func togglePanel() {
+        if panel.isShown { panel.performClose(nil); return }
+        guard let button = item.button else { return }
+        refreshPanel()
+        panel.contentViewController = NSHostingController(rootView: DeskPanel(pin: self))
+        panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        panel.contentViewController?.view.window?.makeKey()
+    }
+
+    func refreshPanel() {
+        screens = Display.current
+        for screen in screens { refreshInput(screen) }
+    }
+
+    var activeLayout: DeskMode? {
+        let desk = screens.filter(\.isDellP3225QE)
+        guard desk.count == 2 else { return nil }
+        let inputs = desk.compactMap { lastReads[$0.uuid]?.code }
+        return DeskMode.allCases.first { $0.inputs == inputs }
+    }
+
+    func refreshInput(_ screen: Display) {
+        if let read = lastReads[screen.uuid], Date().timeIntervalSince(read.time) < 2 { return }
+        guard !pendingWrites.contains(screen.uuid), pendingReads.insert(screen.uuid).inserted else { return }
+        inputQueue.async {
+            let code = DisplayInput.read(screen.uuid)
+            DispatchQueue.main.async {
+                self.pendingReads.remove(screen.uuid)
+                guard !self.pendingWrites.contains(screen.uuid) else { return }
+                self.lastReads[screen.uuid] = (Date(), code)
+            }
+        }
+    }
+
+    func switchInput(_ code: Int, on screen: Display) {
+        guard screen.isDellP3225QE, pendingWrites.insert(screen.uuid).inserted else { return }
+        inputQueue.async {
+            let sent = DisplayInput.select(code, on: screen.uuid)
+            DispatchQueue.main.async {
+                self.pendingWrites.remove(screen.uuid)
+                self.lastReads.removeValue(forKey: screen.uuid)
+                self.refreshInput(screen)
+                if !sent { self.error("Couldn’t switch the input on " + screen.name + ".") }
+            }
+        }
+    }
+
+    func rename(_ screen: Display, to name: String) {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { UserDefaults.standard.removeObject(forKey: screen.aliasKey) }
+        else { UserDefaults.standard.set(value, forKey: screen.aliasKey) }
+        screens = Display.current
+        updateIcon()
+    }
+
+    private var displayAtPointer: Display? {
+        let point = NSEvent.mouseLocation
+        return Display.current.first { NSMouseInRect(point, $0.frame, false) }
+    }
+
+    func applyDeskMode(_ mode: DeskMode) {
+        if modeInProgress { queuedMode = mode; return }
+        let serials = deskSerials()
+        guard serials.count == 2 else { return error("Show both monitors on the Mac mini once to learn Left and Right.") }
+        if kept != nil {
+            guard restoreHiddenDisplays() else { return error("Couldn’t restore displays before switching modes.") }
+            clearPin()
+        }
+        modeInProgress = true
+        inputQueue.async {
+            let failure = DisplayInput.apply(mode, serials: serials)
+            DispatchQueue.main.async {
+                self.modeInProgress = false
+                self.lastReads.removeAll()
+                if self.panel.isShown { self.refreshPanel() }
+                if let next = self.queuedMode {
+                    self.queuedMode = nil
+                    self.applyDeskMode(next)
+                    return
+                }
+                if let failure { self.error(failure); return }
+                if mode == .miniLeft || mode == .miniRight {
+                    let serial = serials[mode == .miniLeft ? 0 : 1]
+                    let screens = Display.current
+                    if screens.count == 2, screens.allSatisfy(\.isDellP3225QE),
+                       let target = screens.first(where: { CGDisplaySerialNumber($0.id) == serial }) {
+                        self.pinDisplay(target.id)
+                    }
                 }
             }
         }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Reset All Displays", action: #selector(resetAllDisplays), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Quit Monitor Pin", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
-    @objc func pin(_ sender: NSMenuItem) {
+    func toggleAtPointer() {
+        if kept != nil { restore(); return }
+        if let display = displayAtPointer { pinDisplay(display.id) }
+    }
+
+    func pinDisplay(_ id: ID) {
         let screens = Display.current
-        guard kept == nil, let target = screens.first(where: { $0.id == sender.representedObject as? ID }),
+        guard kept == nil, enable != nil, screens.count > 1, let target = screens.first(where: { $0.id == id }),
               CGDisplayIsActive(target.id) != 0 else { return }
         let others = screens.map(\.id).filter { $0 != target.id }
         guard change(others, on: false) else { return error("Couldn’t pin this display.") }
@@ -95,7 +214,11 @@ final class Pin: NSObject, NSApplicationDelegate, NSMenuDelegate {
         verifySoon()
     }
 
-    func applicationDidChangeScreenParameters(_ notification: Notification) { verifySoon() }
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        if !modeInProgress && kept == nil { _ = deskSerials() }
+        if panel.isShown { refreshPanel() }
+        verifySoon()
+    }
 
     func verifySoon() {
         check?.cancel()
@@ -110,12 +233,20 @@ final class Pin: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        check?.cancel()
+        if kept != nil { _ = restoreHiddenDisplays() }
+    }
+
+    private func restoreHiddenDisplays() -> Bool {
+        let missing = hiddenIDs.filter { CGDisplayIsActive($0) == 0 }
+        return missing.isEmpty || change(missing, on: true)
+    }
+
     @objc func restore() {
         check?.cancel()
         guard kept != nil else { return }
-        let missing = hiddenIDs.filter { CGDisplayIsActive($0) == 0 }
-        if !missing.isEmpty && !change(missing, on: true) {
-            // Ending the app-scoped transaction restores the session layout.
+        if !restoreHiddenDisplays() {
             NSApp.terminate(nil)
             return
         }
@@ -142,11 +273,22 @@ final class Pin: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-if CommandLine.arguments.contains("--check") {
-    print("Display control available:", enable != nil)
-    exit(enable == nil ? 1 : 0)
+@main
+enum MonitorPinApp {
+    static func main() {
+        if CommandLine.arguments.contains("--check") {
+            print("Display control available:", enable != nil)
+            exit(enable == nil ? 1 : 0)
+        }
+        if CommandLine.arguments.contains("--inputs") {
+            for display in Display.current {
+                print(display.name + " · " + (DisplayInput.read(display.uuid).map(DisplayInput.label) ?? "Input unavailable"))
+            }
+            return
+        }
+        let app = NSApplication.shared
+        let delegate = Pin()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
 }
-let app = NSApplication.shared
-let delegate = Pin()
-app.delegate = delegate
-app.run()
